@@ -349,6 +349,35 @@ async def selftest():
     results.sort(key=lambda r: r["seq"])
     return {"ok": all(r["ok"] for r in results),
             "passed": f"{sum(r['ok'] for r in results)}/{len(results)}",
-            "llm": {"provider": compiler.PROVIDER, "model": compiler.MODEL, "key_set": bool(compiler.API_KEY)},
+            "llm": {"provider": compiler.PROVIDER, "model": compiler.MODEL, "key_set": bool(compiler.API_KEY),
+                    "working": compiler.WORKING, "recent_errors": compiler.LAST_ERRORS},
             "total_ms": int((_time.monotonic() - t0) * 1000),
             "results": results}
+
+
+@app.get("/llmtest")
+async def llmtest():
+    """Open in a browser: tries every candidate model on one real rule and reports status, time and correctness."""
+    import time as _time
+    text = ("If the customer has failed to log in 2 or more times in the 45 minutes before this event, and their "
+            "SIM was swapped 60 minutes ago or less, hold it for the analysts as an account takeover, and keep "
+            "checking the rest.")
+    want = {"all": [{"fact": "f.failed_logins_45m", "op": "gte", "value": 2},
+                    {"fact": "f.mins_since_sim_swap", "op": "lte", "value": 60}]}
+    user = "Compile these rules:\n" + json.dumps({"0": text}, indent=1)
+    out = []
+    for model, full in compiler._variants():
+        t = _time.monotonic()
+        try:
+            raw = await compiler._call_llm(user, timeout=20, model=model, full=full)
+            part = compiler._extract_json(raw)
+            part = part.get("rules", part)
+            part = part.get("0") if isinstance(part, dict) else None
+            ok = isinstance(part, dict) and part.get("when") == want
+            out.append({"model": model, "full": full, "status": "ok", "correct": ok,
+                        "seconds": round(_time.monotonic() - t, 2), "when": part and part.get("when")})
+        except Exception as e:
+            msg = e.response.text[:200] if hasattr(e, "response") and e.response is not None else repr(e)
+            out.append({"model": model, "full": full, "status": "error",
+                        "seconds": round(_time.monotonic() - t, 2), "error": msg})
+    return {"key_set": bool(compiler.API_KEY), "base_url": compiler.BASE_URL, "results": out}
