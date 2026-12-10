@@ -299,3 +299,56 @@ async def decide(req: Request):
 
     st, body = await asyncio.shield(fut)
     return reply(st, body)
+
+
+# ---------------------------------------------------------------- self test
+@app.get("/selftest")
+async def selftest():
+    """Open in a browser: replays tests/Night_Watch_Night_0.json against this running service
+    (with the real LLM compiler) in a fresh session and reports every delivery."""
+    import os
+    import time as _time
+    import httpx as _httpx
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tests", "Night_Watch_Night_0.json")
+    if not os.path.exists(path):
+        return {"ok": False, "error": "tests/Night_Watch_Night_0.json not found in the repo"}
+    night = json.load(open(path, encoding="utf-8"))
+    sid = f"SELFTEST-{_time.time_ns()}"
+    results = []
+    t0 = _time.monotonic()
+
+    async def send(client, d):
+        e = dict(d["event"], session_id=sid)
+        t = _time.monotonic()
+        r = await client.post("/decide", json=e)
+        got = r.json()
+        g = {k: v for k, v in got.items() if k != "explanation"}
+        x = {k: v for k, v in d["body"].items() if k != "explanation"}
+        ok = r.status_code == d["status"] and g == x
+        results.append({"seq": e.get("seq"), "type": e.get("type"), "ok": ok,
+                        "ms": int((_time.monotonic() - t) * 1000),
+                        **({} if ok else {"expected": [d["status"], x], "got": [r.status_code, g]})})
+
+    transport = _httpx.ASGITransport(app=app)
+    async with _httpx.AsyncClient(transport=transport, base_url="http://selftest", timeout=20) as client:
+        ds, i = night["deliveries"], 0
+        while i < len(ds):
+            if ds[i]["wave"] == "seq":
+                await send(client, ds[i]); i += 1
+            else:
+                j = i
+                while j < len(ds) and ds[j]["wave"] == ds[i]["wave"]:
+                    j += 1
+                tasks = []
+                for k in range(i, j):
+                    tasks.append(asyncio.ensure_future(send(client, ds[k])))
+                    await asyncio.sleep(0.05)
+                await asyncio.gather(*tasks)
+                i = j
+    sessions.pop(sid, None)
+    results.sort(key=lambda r: r["seq"])
+    return {"ok": all(r["ok"] for r in results),
+            "passed": f"{sum(r['ok'] for r in results)}/{len(results)}",
+            "llm": {"provider": compiler.PROVIDER, "model": compiler.MODEL, "key_set": bool(compiler.API_KEY)},
+            "total_ms": int((_time.monotonic() - t0) * 1000),
+            "results": results}
