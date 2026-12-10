@@ -1,4 +1,4 @@
-"""Turns the desk's English rule texts into exact rules with an LLM (Rule Language §1.7).
+"""Turns the desk's English rule texts into exact rules with an LLM (Rule Language ยง1.7).
 
 Configure with environment variables:
   LLM_PROVIDER   "openai" (any OpenAI-compatible API: Gemini, Groq, OpenRouter, OpenAI) or "anthropic"
@@ -158,8 +158,8 @@ You receive several rules keyed by an index. Reply with ONLY a JSON object: {"ru
 
 # ---------- deterministic outcome reading (outcome words are fixed by the desk) ----------
 def outcome_from_text(text):
-    t = re.sub(r'"[^"]*"|“[^”]*”', " ", text)   # ignore quoted values
-    t = t.lower().replace("’", "'").replace("‘", "'")
+    t = re.sub(r'"[^"]*"|โ€[^โ€]*โ€', " ", text)   # ignore quoted values
+    t = t.lower().replace("โ€", "'").replace("โ€", "'")
     out = {}
     decs = set()
     if re.search(r"\bapprove\b", t):
@@ -232,38 +232,72 @@ def _extract_json(s):
     return json.loads(s[i:j + 1])
 
 
-async def _call_llm(user_msg, timeout):
+LAST_ERRORS = []     # recent LLM errors, shown by /selftest and /llmtest
+
+
+def _note(err):
+    LAST_ERRORS.append(f"{time.strftime('%H:%M:%S')} {err}"[:400])
+    del LAST_ERRORS[:-8]
+
+
+def candidate_models():
+    out = []
+    for m in [MODEL] + [x.strip() for x in os.environ.get("LLM_FALLBACK_MODELS",
+              "gemini-flash-latest,gemini-2.5-flash,gemini-flash-lite-latest,gemini-2.0-flash").split(",")]:
+        if m and m not in out:
+            out.append(m)
+    if "googleapis" not in BASE_URL and not os.environ.get("LLM_FALLBACK_MODELS"):
+        out = [MODEL]           # fallbacks are Gemini names; only use them on Gemini
+    if PROVIDER == "anthropic":
+        out = [MODEL]
+    return out
+
+
+def _variants():
+    v = []
+    for m in candidate_models():
+        v.append((m, True))     # with response_format + LLM_EXTRA_JSON
+        v.append((m, False))    # plain request
+    return v
+
+
+BAD = set()       # variants that returned a hard 4xx error
+WORKING = None    # first variant that worked
+
+
+async def _call_llm(user_msg, timeout, model=None, full=True, system=None):
     global _client
     if _client is None:
         _client = httpx.AsyncClient()
     if not API_KEY:
         raise CompileError("LLM_API_KEY not set")
+    model = model or MODEL
+    system = system or SYSTEM
     if PROVIDER == "anthropic":
         url = (os.environ.get("LLM_BASE_URL") or "https://api.anthropic.com").rstrip("/") + "/v1/messages"
-        body = {"model": MODEL, "max_tokens": 4096, "temperature": 0, "system": SYSTEM,
+        body = {"model": model, "max_tokens": 4096, "temperature": 0, "system": system,
                 "messages": [{"role": "user", "content": user_msg}]}
-        body.update(EXTRA)
+        if full:
+            body.update(EXTRA)
         r = await _client.post(url, json=body, timeout=timeout,
                                headers={"x-api-key": API_KEY, "anthropic-version": "2023-06-01"})
         r.raise_for_status()
         return "".join(b.get("text", "") for b in r.json()["content"])
     url = BASE_URL + "/chat/completions"
-    body = {"model": MODEL, "temperature": 0,
-            "messages": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": user_msg}],
-            "response_format": {"type": "json_object"}}
-    body.update(EXTRA)
+    body = {"model": model, "temperature": 0,
+            "messages": [{"role": "system", "content": system}, {"role": "user", "content": user_msg}]}
+    if full:
+        body["response_format"] = {"type": "json_object"}
+        body.update(EXTRA)
     r = await _client.post(url, json=body, timeout=timeout,
                            headers={"Authorization": f"Bearer {API_KEY}"})
-    if r.status_code == 400 and "response_format" in body:
-        body.pop("response_format")
-        r = await _client.post(url, json=body, timeout=timeout,
-                               headers={"Authorization": f"Bearer {API_KEY}"})
     r.raise_for_status()
     return r.json()["choices"][0]["message"]["content"]
 
 
 async def compile_texts(texts):
     """Compile a list of rule texts. Returns {text: part}. Raises CompileError."""
+    global WORKING
     result, todo = {}, []
     for t in texts:
         if t in OVERRIDE:
@@ -281,8 +315,13 @@ async def compile_texts(texts):
         left = deadline - time.monotonic()
         if left < 0.8:
             break
+        variants = [WORKING] if WORKING else [v for v in _variants() if v not in BAD]
+        if not variants:
+            BAD.clear()
+            variants = _variants()
+        model, full = variants[0]
         try:
-            raw = await _call_llm(user, timeout=left)
+            raw = await _call_llm(user, timeout=left, model=model, full=full)
             data = _extract_json(raw)
             rules = data.get("rules", data)
             if isinstance(rules, list):
@@ -290,16 +329,28 @@ async def compile_texts(texts):
             out = {}
             for i, t in enumerate(todo):
                 out[t] = _finish(rules.get(str(i)), t)
+            WORKING = (model, full)
             for t, p in out.items():
                 _cache[t] = p
                 result[t] = p
             return result
         except httpx.HTTPStatusError as e:
             last_err = e
-            if e.response.status_code == 429:
+            code = e.response.status_code
+            _note(f"{model} full={full} HTTP {code}: {e.response.text[:250]}")
+            if code == 429 or code >= 500:
                 await asyncio.sleep(min(1.0, max(0, deadline - time.monotonic() - 1)))
+            else:
+                BAD.add((model, full))
+                if WORKING == (model, full):
+                    WORKING = None
+        except httpx.TimeoutException as e:
+            last_err = e
+            _note(f"{model} full={full} timeout")
         except Exception as e:  # malformed output, network, etc. -> retry while time allows
             last_err = e
+            _note(f"{model} full={full} {type(e).__name__}: {e}")
+            await asyncio.sleep(0.2)
     raise CompileError(f"compile failed: {last_err!r}")
 
 
