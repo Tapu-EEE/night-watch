@@ -243,7 +243,7 @@ def _note(err):
 def candidate_models():
     out = []
     for m in [MODEL] + [x.strip() for x in os.environ.get("LLM_FALLBACK_MODELS",
-              "gemini-flash-latest,gemini-2.5-flash,gemini-flash-lite-latest,gemini-2.0-flash").split(",")]:
+              "gemini-3.5-flash-lite,gemini-flash-lite-latest,gemini-3.8-flash,gemini-flash-latest").split(",")]:
         if m and m not in out:
             out.append(m)
     if "googleapis" not in BASE_URL and not os.environ.get("LLM_FALLBACK_MODELS"):
@@ -256,12 +256,13 @@ def candidate_models():
 def _variants():
     v = []
     for m in candidate_models():
+        v.append((m, False))    # plain request (fastest, most compatible)
         v.append((m, True))     # with response_format + LLM_EXTRA_JSON
-        v.append((m, False))    # plain request
     return v
 
 
 BAD = set()       # variants that returned a hard 4xx error
+COOL = {}         # variant -> monotonic time until which it is skipped (busy / rate limited / slow)
 WORKING = None    # first variant that worked
 
 
@@ -315,13 +316,15 @@ async def compile_texts(texts):
         left = deadline - time.monotonic()
         if left < 0.8:
             break
-        variants = [WORKING] if WORKING else [v for v in _variants() if v not in BAD]
+        now = time.monotonic()
+        variants = [v for v in _variants() if v not in BAD and COOL.get(v, 0) <= now]
+        if WORKING in variants:
+            variants = [WORKING] + [v for v in variants if v != WORKING]
         if not variants:
-            BAD.clear()
-            variants = _variants()
+            variants = [v for v in _variants() if v not in BAD] or _variants()
         model, full = variants[0]
         try:
-            raw = await _call_llm(user, timeout=left, model=model, full=full)
+            raw = await _call_llm(user, timeout=min(left, 6.0), model=model, full=full)
             data = _extract_json(raw)
             rules = data.get("rules", data)
             if isinstance(rules, list):
@@ -339,7 +342,9 @@ async def compile_texts(texts):
             code = e.response.status_code
             _note(f"{model} full={full} HTTP {code}: {e.response.text[:250]}")
             if code == 429 or code >= 500:
-                await asyncio.sleep(min(1.0, max(0, deadline - time.monotonic() - 1)))
+                COOL[(model, full)] = time.monotonic() + 30
+                if WORKING == (model, full):
+                    WORKING = None
             else:
                 BAD.add((model, full))
                 if WORKING == (model, full):
@@ -347,6 +352,9 @@ async def compile_texts(texts):
         except httpx.TimeoutException as e:
             last_err = e
             _note(f"{model} full={full} timeout")
+            COOL[(model, full)] = time.monotonic() + 30
+            if WORKING == (model, full):
+                WORKING = None
         except Exception as e:  # malformed output, network, etc. -> retry while time allows
             last_err = e
             _note(f"{model} full={full} {type(e).__name__}: {e}")
